@@ -31,9 +31,6 @@ _THINKING_MAX = 300
 _ARGS_MAX = 220
 _RESULT_MAX = 400
 _KICKOFF_MAX = 500
-# Stream deltas are buffered and flushed as one assistant line when another
-# event type arrives (or on completion); capped so a huge reply can't hold memory.
-_STREAM_BUFFER_FLUSH_CHARS = 4000
 _TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -98,8 +95,7 @@ class LiveTranscriptWriter:
         self.task_index = task_index
         self._ok = False
         self._lock = threading.Lock()
-        self._stream_buf: list[str] = []
-        self._stream_len = 0
+        self._stream_open = False
         self.path: Optional[Path] = None
         with _best_effort(f"init ({delegation_id} task {task_index})"):
             goal_line = _one_line(goal, _KICKOFF_MAX)
@@ -125,6 +121,9 @@ class LiveTranscriptWriter:
         line = f"{time.strftime('%H:%M:%S')} {role:<9}| {_redact(text)}\n"
         try:
             with self._lock, open(self.path, "a", encoding="utf-8") as fh:
+                if self._stream_open:
+                    fh.write("\n")
+                    self._stream_open = False
                 fh.write(line)
         except Exception as exc:
             self._ok = False
@@ -135,13 +134,13 @@ class LiveTranscriptWriter:
             self.event(role, t)
 
     def assistant_text(self, text: str) -> None:
-        self._line("assistant", text, _ASSISTANT_MAX)
+        if text:
+            self.event("assistant", " ".join(str(text).split()))
 
     def thinking(self, text: str) -> None:
         self._line("think", text, _THINKING_MAX)
 
     def tool_start(self, name: str, args_preview: Any = None) -> None:
-        self.flush_stream()
         self.event("tool", f"-> {name or '?'}({_one_line(args_preview, _ARGS_MAX)})")
 
     def tool_result(self, name: str, result: Any = None,
@@ -155,22 +154,36 @@ class LiveTranscriptWriter:
 
     def marker(self, text: str) -> None:
         """Lifecycle marker: start / final / error / interrupt / budget."""
-        self.flush_stream()
         self.event("final", _one_line(text, _ASSISTANT_MAX))
 
     def add_stream_delta(self, delta: str) -> None:
-        """Buffer streamed assistant reply text; flushed as one line."""
+        """Append streamed text to the current assistant line as it arrives."""
         if not delta or not self._ok:
             return
-        self._stream_buf.append(delta)
-        self._stream_len += len(delta)
-        if self._stream_len >= _STREAM_BUFFER_FLUSH_CHARS:
-            self.flush_stream()
+        # V1 records are single-line; keep spaces across chunk boundaries.
+        text = _redact(str(delta)).replace("\r", " ").replace("\n", " ")
+        try:
+            with self._lock, open(self.path, "a", encoding="utf-8") as fh:
+                if not self._stream_open:
+                    fh.write(f"{time.strftime('%H:%M:%S')} {'assistant':<9}| ")
+                    self._stream_open = True
+                fh.write(text)
+        except Exception as exc:
+            self._ok = False
+            logger.debug("Live transcript write failed (%s): %s", self.path, exc)
 
     def flush_stream(self) -> None:
-        if self._stream_buf:
-            text, self._stream_buf, self._stream_len = "".join(self._stream_buf), [], 0
-            self.assistant_text(text)
+        if not self._ok or self.path is None:
+            return
+        try:
+            with self._lock:
+                if self._stream_open:
+                    with open(self.path, "a", encoding="utf-8") as fh:
+                        fh.write("\n")
+                    self._stream_open = False
+        except Exception as exc:
+            self._ok = False
+            logger.debug("Live transcript write failed (%s): %s", self.path, exc)
 
     def _on_complete(self, tool_name, preview, args, kwargs):
         dur = kwargs.get("duration_seconds")

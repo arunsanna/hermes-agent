@@ -49,13 +49,14 @@ def test_writer_precreates_file_with_header():
     assert w.path.parent.parent == live_transcript_root()
 
 
-def test_stream_deltas_buffer_and_flush_as_one_line():
+def test_stream_deltas_are_visible_before_completion_and_keep_word_boundaries():
     w = LiveTranscriptWriter("deleg_stream", 0, "g")
-    w.add_stream_delta("Hello ")
+    w.add_stream_delta("Hel")
+    assert "assistant| Hel" in w.path.read_text(encoding="utf-8")
+    w.add_stream_delta("lo ")
     w.add_stream_delta("world, ")
     w.add_stream_delta("streaming.")
-    # Not yet flushed
-    assert "Hello world" not in w.path.read_text(encoding="utf-8")
+    assert "assistant| Hello world, streaming." in w.path.read_text(encoding="utf-8")
     w.flush_stream()
     text = w.path.read_text(encoding="utf-8")
     assert "Hello world, streaming." in text
@@ -64,6 +65,48 @@ def test_stream_deltas_buffer_and_flush_as_one_line():
     w.tool_start("read_file", "foo.py")
     text = w.path.read_text(encoding="utf-8")
     assert text.index("more text") < text.index("-> read_file")
+
+
+def test_long_stream_is_complete_and_later_events_start_new_lines():
+    w = LiveTranscriptWriter("deleg_long_stream", 0, "g")
+    answer = "alpha beta " * 500 + "final marker"
+    for index in range(0, len(answer), 7):
+        w.add_stream_delta(answer[index:index + 7])
+    running = w.path.read_text(encoding="utf-8")
+    assert f"assistant| {answer}" in running
+    w.observe("_thinking", "separate event")
+    w.observe("subagent.complete", status="completed")
+    finished = w.path.read_text(encoding="utf-8")
+    assert f"assistant| {answer}\n" in finished
+    assert "think    | separate event\n" in finished
+    assert "final    | status=completed" in finished
+
+
+def test_stream_and_concurrent_tool_event_keep_separate_records():
+    w = LiveTranscriptWriter("deleg_concurrent_stream", 0, "g")
+    w.add_stream_delta("first ")
+    ready = threading.Barrier(3)
+
+    def stream():
+        ready.wait()
+        w.add_stream_delta("second")
+
+    def tool():
+        ready.wait()
+        w.tool_start("read_file", "foo.py")
+
+    workers = [threading.Thread(target=stream), threading.Thread(target=tool)]
+    for worker in workers:
+        worker.start()
+    ready.wait()
+    for worker in workers:
+        worker.join()
+    w.flush_stream()
+    body = w.path.read_text(encoding="utf-8").split("=" * 40 + "\n", 1)[1]
+    lines = body.splitlines()
+    assert all("| " in line for line in lines)
+    assert sum("tool     | -> read_file(foo.py)" in line for line in lines) == 1
+    assert sum("second" in line and "assistant| " in line for line in lines) == 1
 
 
 # ---------------------------------------------------------------------------
