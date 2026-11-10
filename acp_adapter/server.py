@@ -31,7 +31,7 @@ from acp_adapter.auth import TERMINAL_SETUP_AUTH_METHOD_ID, build_auth_methods, 
 from acp_adapter.commands import RunPromptAfterCommand, SlashCommandsMixin, _estimate_tokens, _get_goal_manager
 from acp_adapter.content import PromptBlock, _content_blocks_to_openai_user_content, _extract_text
 from acp_adapter.events import (
-    _pending_turn_updates,
+    _bind_turn_updates, _reset_turn_updates,
     AssistantMessageIdAllocator, _build_plan_update_from_todo_result, _send_update, flush_open_tool_calls,
     make_message_cb, make_step_cb, make_thinking_cb, make_tool_progress_cb,
 )
@@ -1864,7 +1864,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         if conn:
             # Shared with the step callback so a runtime that projects
             # ``tool.completed`` closes each call once, not twice.
-            turn_state: dict[str, Any] = {}
+            turn_state: dict[str, Any] = {"switchboard_prompt_message_id": kwargs.get("message_id")}
             tool_progress_cb = make_tool_progress_cb(
                 conn,
                 session_id,
@@ -2045,7 +2045,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     )
 
             agent._on_session_title = _notify_title_update
-            update_token = _pending_turn_updates.set(pending_updates)
+            update_token = _bind_turn_updates(pending_updates, kwargs.get("message_id"))
             try:
                 result = agent.run_conversation(
                     user_message=run_user_content,
@@ -2197,10 +2197,10 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 # delivery before responding, without blocking child/STOP callback locks.
                 if conn:
                     try:
-                        flush_open_tool_calls(conn, session_id, loop, tool_call_ids, tool_call_meta)
+                        flush_open_tool_calls(conn, session_id, loop, tool_call_ids, tool_call_meta, turn_state)
                     except Exception:
                         logger.debug("Could not flush open ACP tool calls for %s", session_id, exc_info=True)
-                _pending_turn_updates.reset(update_token)
+                _reset_turn_updates(update_token)
 
         while True:
             streamed_message = False
@@ -2241,7 +2241,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     state.is_running = False
                     state.current_prompt_text = ""
                 if conn:
-                    flush_open_tool_calls(conn, session_id, loop, tool_call_ids, tool_call_meta)
+                    flush_open_tool_calls(conn, session_id, loop, tool_call_ids, tool_call_meta, turn_state)
                     for update in flush_async_background_dispatches(
                         delegation_tool_calls, set(delegation_tool_calls)
                     ):
@@ -2475,7 +2475,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 # through the name-keyed FIFO pairing (long-turn steering/compression
                 # drift), so clients never keep stuck in-progress items past end_turn.
                 if conn:
-                    flush_open_tool_calls(conn, session_id, loop, tool_call_ids, tool_call_meta)
+                    flush_open_tool_calls(conn, session_id, loop, tool_call_ids, tool_call_meta, turn_state)
                     for update in flush_async_background_dispatches(
                         delegation_tool_calls, missing_result_ids
                     ):
