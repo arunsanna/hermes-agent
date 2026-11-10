@@ -32,6 +32,66 @@ logger = logging.getLogger(__name__)
 
 # A turn awaits its scheduled writes after leaving the worker, never under child locks.
 _pending_turn_updates: ContextVar[list[Any] | None] = ContextVar("acp_turn_updates", default=None)
+_prompt_message_id: ContextVar[str | None] = ContextVar("acp_prompt_message_id", default=None)
+_PROMPT_UNSET = object()
+
+
+def _valid_prompt_message_id(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = str(uuid.UUID(value))
+    except (ValueError, AttributeError):
+        return None
+    return parsed if value.lower() == parsed else None
+
+
+def _bind_turn_updates(updates: list[Any], message_id: Any) -> tuple[Any, Any]:
+    return (_pending_turn_updates.set(updates), _prompt_message_id.set(_valid_prompt_message_id(message_id)))
+
+
+def _reset_turn_updates(tokens: tuple[Any, Any]) -> None:
+    _prompt_message_id.reset(tokens[1])
+    _pending_turn_updates.reset(tokens[0])
+
+
+def _tool_source_matches(tool_id: str | None, metadata: dict[str, dict[str, Any]]) -> bool:
+    return tool_id is not None and tool_id in metadata and metadata[tool_id].get("prompt_message_id") == _prompt_message_id.get()
+
+
+def _matching_pending_tool(queue: Any, source_id: str, metadata: dict[str, dict[str, Any]]) -> str | None:
+    return next((item for item in (queue or ()) if (not source_id or item == source_id)
+                 and _tool_source_matches(item, metadata)), None)
+
+
+def _tool_metadata(args: dict[str, Any], snapshot: Any) -> dict[str, Any]:
+    metadata = {"args": args, "snapshot": snapshot}
+    if prompt_id := _prompt_message_id.get():
+        metadata["prompt_message_id"] = prompt_id
+    return metadata
+
+
+def _mark_turn_completion(turn_state: dict[str, Any] | None) -> None:
+    if turn_state is not None and turn_state.get("switchboard_prompt_message_id") == _prompt_message_id.get():
+        turn_state["saw_completion"] = True
+
+
+def _stamp_tool_update(update: Any, *, prompt_id: Any = _PROMPT_UNSET, result_observed: bool | None = None) -> Any:
+    """Attach only gateway-safe causal metadata; never copy tool content."""
+    if getattr(update, "session_update", None) not in {"tool_call", "tool_call_update"}:
+        return update
+    identity = _prompt_message_id.get() if prompt_id is _PROMPT_UNSET else _valid_prompt_message_id(prompt_id)
+    if identity is None and result_observed is None:
+        return update
+    meta = getattr(update, "field_meta", None) or {}
+    if not isinstance(meta, dict) or not isinstance(meta.get("switchboard", {}), dict):
+        return update
+    switchboard = dict(meta.get("switchboard", {}))
+    if identity is not None:
+        switchboard["promptMessageId"] = identity
+    if result_observed is not None:
+        switchboard["toolResultObserved"] = result_observed
+    return update.model_copy(update={"field_meta": {**meta, "switchboard": switchboard}})
 
 
 def _subagent_updates_enabled() -> bool:
@@ -224,7 +284,7 @@ def close_tool_call(
 
 def flush_open_tool_calls(
     conn: acp.Client, session_id: str, loop: asyncio.AbstractEventLoop, tool_call_ids: dict[str, deque[str]],
-    tool_call_meta: dict[str, dict[str, Any]],
+    tool_call_meta: dict[str, dict[str, Any]], turn_state: dict[str, Any] | None = None,
 ) -> int:
     """Close every tool call still open at the end of a turn, and report how many there were.
 
@@ -244,10 +304,10 @@ def flush_open_tool_calls(
             meta = tool_call_meta.pop(tc_id, {})
             _send_update(
                 conn, session_id, loop,
-                build_tool_complete(
+                _stamp_tool_update(build_tool_complete(
                     tc_id, name, result=None,
                     function_args=meta.get("args"), snapshot=meta.get("snapshot"),
-                ),
+                ), prompt_id=meta.get("prompt_message_id"), result_observed=False),
             )
             flushed += 1
         tool_call_ids.pop(name, None)
@@ -489,8 +549,6 @@ def make_tool_progress_cb(
             _handle_subagent_event(event_type, name, preview, kwargs)
             return
         if event_type == "tool.completed" and name:
-            if turn_state is not None:
-                turn_state["saw_completion"] = True
             # delegate_task's completion has separate background/async dispatch-card
             # semantics (see tools.py's build_async_background_completion); it never
             # closes through this immediate fast path.
@@ -498,19 +556,14 @@ def make_tool_progress_cb(
                 return
             queue = _upgrade_queue(tool_call_ids, name)
             source_id = str(kwargs.get("tool_call_id") or "").strip()
-            tc_id = None
-            if queue:
-                if source_id:
-                    if source_id in queue:
-                        tc_id = source_id
-                else:
-                    tc_id = queue[0]
+            tc_id = _matching_pending_tool(queue, source_id, tool_call_meta)
             if tc_id is None:
                 logger.debug(
                     "ACP completion for %r has no matching tool_call id; dropping",
                     name,
                 )
                 return
+            _mark_turn_completion(turn_state)
             meta = tool_call_meta.get(tc_id, {})
             result = kwargs.get("result")
             try:
@@ -530,7 +583,7 @@ def make_tool_progress_cb(
                     "Failed to render ACP completion for %r", name, exc_info=True
                 )
                 return
-            if not _send_update(conn, session_id, loop, update):
+            if not _send_update(conn, session_id, loop, _stamp_tool_update(update, result_observed=True)):
                 return
             queue.remove(tc_id)
             tool_call_meta.pop(tc_id, None)
@@ -570,7 +623,7 @@ def make_tool_progress_cb(
                 snapshot = capture_local_edit_snapshot(name, args)
             except Exception:
                 logger.debug("Failed to capture ACP edit snapshot for %s", name, exc_info=True)
-        tool_call_meta[tc_id] = {"args": args, "snapshot": snapshot}
+        tool_call_meta[tc_id] = _tool_metadata(args, snapshot)
 
         edit_diff = None
         if name in {"write_file", "patch"} and edit_approval_policy_getter is not None:
@@ -585,7 +638,7 @@ def make_tool_progress_cb(
             except Exception:
                 logger.debug("Failed to prepare auto-approved ACP edit diff for %s", name, exc_info=True)
 
-        update = build_tool_start(tc_id, name, args, edit_diff=edit_diff)
+        update = _stamp_tool_update(build_tool_start(tc_id, name, args, edit_diff=edit_diff))
         _send_update(conn, session_id, loop, update)
 
     return _tool_progress
@@ -705,7 +758,10 @@ def make_step_cb(
             if not (turn_state or {}).get("saw_completion"):
                 queue = _upgrade_queue(tool_call_ids, tool_name)
                 if queue:
-                    tc_id = queue.popleft()
+                    tc_id = next((item for item in queue if _tool_source_matches(item, tool_call_meta)), None)
+                    if tc_id is None:
+                        continue
+                    queue.remove(tc_id)
                     meta = tool_call_meta.pop(tc_id, {})
                     # ``prev_tools`` carries the wire ``arguments`` JSON *string*; the content
                     # builders index it as a dict, so an uncoerced string raised inside this
@@ -725,7 +781,9 @@ def make_step_cb(
                         function_args=coerce_tool_args(function_args) if function_args else meta.get("args"),
                         snapshot=meta.get("snapshot"),
                     )
-                    _send_update(conn, session_id, loop, update)
+                    _send_update(conn, session_id, loop, _stamp_tool_update(update, result_observed=(
+                        isinstance(tool_info, dict) and result is not None
+                    )))
                     if not queue:
                         tool_call_ids.pop(tool_name, None)
                 else:

@@ -1,8 +1,10 @@
 """Tests for acp_adapter.events — callback factories for ACP notifications."""
 
 import asyncio
+import contextvars
 import gc
 import json
+import threading
 import uuid
 import warnings
 from concurrent.futures import Future
@@ -45,6 +47,246 @@ def event_loop_fixture():
 
 
 class TestToolProgressCallback:
+
+    def test_tool_updates_keep_their_original_prompt_identity(self, mock_conn, event_loop_fixture):
+        """A late callback must not be attributed to a later prompt."""
+        first_id = str(uuid.uuid4())
+        second_id = str(uuid.uuid4())
+        first = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, {}, {})
+        second = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, {}, {})
+        source_turn = contextvars.ContextVar("test_prompt_identity", default=None)
+        with patch("acp_adapter.events._prompt_message_id", source_turn, create=True), \
+                patch("acp_adapter.events._send_update", return_value=True) as sent:
+            source_turn.set(first_id)
+            first("tool.started", "terminal", None, {"command": "first"}, tool_call_id="a")
+            source_turn.set(second_id)
+            second("tool.started", "terminal", None, {"command": "second"}, tool_call_id="b")
+            # A delayed worker can read the newly installed callback from the
+            # shared agent. Its captured source context still belongs to A.
+            source_turn.set(first_id)
+            second("tool.started", "terminal", None, {"command": "late"}, tool_call_id="late")
+            first("tool.completed", "terminal", None, None, tool_call_id="a", result="done")
+        updates = [call.args[3] for call in sent.call_args_list]
+        assert [u.field_meta["switchboard"]["promptMessageId"] for u in updates] == [first_id, second_id, first_id, first_id]
+        assert updates[-1].field_meta["switchboard"]["toolResultObserved"] is True
+
+    def test_legacy_tool_updates_do_not_invent_a_prompt_identity(self, mock_conn, event_loop_fixture):
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, {}, {})
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            progress("tool.started", "terminal", None, {"command": "x"}, tool_call_id="a")
+        assert sent.call_args.args[3].field_meta is None
+
+    def test_legacy_completion_with_missing_metadata_does_not_duplicate_flush(self, mock_conn, event_loop_fixture):
+        from collections import deque
+        ids, meta = {"terminal": deque(["old"])}, {}
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, ids, meta)
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            progress("tool.completed", "terminal", None, None, tool_call_id="old", result="done")
+            make_step_cb(mock_conn, "session-1", event_loop_fixture, ids, meta)(1, [{"name":"terminal", "result":"done"}])
+        assert sent.call_count == 0
+
+    def test_old_worker_context_survives_callback_replacement(self, mock_conn, event_loop_fixture):
+        """A worker left behind by one prompt cannot acquire the next prompt's ID."""
+        from acp_adapter import events
+        from tools.thread_context import propagate_context_to_thread
+
+        old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+        current = {"callback": None}
+        tokens = events._bind_turn_updates([], old_id)
+        try:
+            with patch("tools.thread_context._callback_api", return_value=()):
+                worker = propagate_context_to_thread(lambda: current["callback"](
+                    "tool.started", "terminal", None, {"command": "x"}, tool_call_id="old"))
+        finally:
+            events._reset_turn_updates(tokens)
+        current["callback"] = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, {}, {},
+            turn_state={"switchboard_prompt_message_id": new_id})
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert sent.call_args.args[3].field_meta["switchboard"]["promptMessageId"] == old_id
+
+    def test_forced_flush_is_not_an_observed_tool_result(self, mock_conn, event_loop_fixture):
+        from acp_adapter import events
+        prompt_id = str(uuid.uuid4())
+        ids, meta = {}, {}
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, ids, meta)
+        tokens = events._bind_turn_updates([], prompt_id)
+        try:
+            with patch("acp_adapter.events._send_update", return_value=True) as sent:
+                progress("tool.started", "terminal", None, {"command": "x"}, tool_call_id="a")
+                assert flush_open_tool_calls(mock_conn, "session-1", event_loop_fixture, ids, meta,
+                    {"switchboard_prompt_message_id": prompt_id}) == 1
+        finally:
+            events._reset_turn_updates(tokens)
+        finish = sent.call_args.args[3]
+        assert finish.field_meta["switchboard"]["promptMessageId"] == prompt_id
+        assert finish.field_meta["switchboard"]["toolResultObserved"] is False
+
+    def test_late_old_start_is_not_closed_as_the_new_turn(self, mock_conn, event_loop_fixture):
+        from acp_adapter import events
+        old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+        ids, meta = {}, {}
+        state = {"switchboard_prompt_message_id": new_id}
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, ids, meta, turn_state=state)
+        step = make_step_cb(mock_conn, "session-1", event_loop_fixture, ids, meta, turn_state=state)
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            tokens = events._bind_turn_updates([], old_id)
+            try:
+                progress("tool.started", "terminal", None, {"command": "old"}, tool_call_id="old")
+            finally:
+                events._reset_turn_updates(tokens)
+            tokens = events._bind_turn_updates([], new_id)
+            try:
+                step(1, [{"name": "terminal", "result": "new turn result"}])
+                assert sent.call_count == 1, "the new turn must not consume the old start"
+                progress("tool.completed", "terminal", None, None, result="new turn result")
+                assert sent.call_count == 1, "a fast completion must not consume the old start"
+                flush_open_tool_calls(mock_conn, "session-1", event_loop_fixture, ids, meta, state)
+            finally:
+                events._reset_turn_updates(tokens)
+        finish = sent.call_args.args[3]
+        assert finish.field_meta["switchboard"]["promptMessageId"] == old_id
+        assert finish.field_meta["switchboard"]["toolResultObserved"] is False
+
+    def test_stamped_prompt_preserves_native_child_completion(self, mock_conn, event_loop_fixture):
+        from acp_adapter import events
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, {}, {})
+        tokens = events._bind_turn_updates([], str(uuid.uuid4()))
+        try:
+            with patch("acp_adapter.events._send_update", return_value=True) as sent:
+                progress("subagent.start", None, "goal", None, subagent_id="child")
+                progress("subagent.complete", None, "done", None, subagent_id="child", status="completed")
+        finally:
+            events._reset_turn_updates(tokens)
+        assert sent.call_count == 2
+        assert sent.call_args_list[0].args[3].tool_call_id == sent.call_args_list[1].args[3].tool_call_id
+        assert sent.call_args_list[1].args[3].status == "completed"
+
+    def test_same_name_fast_completion_selects_its_own_prompt(self, mock_conn, event_loop_fixture):
+        from acp_adapter import events
+        old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+        ids, meta = {}, {}
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, ids, meta)
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            tokens = events._bind_turn_updates([], old_id)
+            try:
+                progress("tool.started", "terminal", None, {}, tool_call_id="old")
+            finally:
+                events._reset_turn_updates(tokens)
+            tokens = events._bind_turn_updates([], new_id)
+            try:
+                progress("tool.started", "terminal", None, {}, tool_call_id="new")
+                progress("tool.completed", "terminal", None, None, result="new result")
+                assert sent.call_args.args[3].tool_call_id == "new"
+                flush_open_tool_calls(mock_conn, "session-1", event_loop_fixture, ids, meta)
+            finally:
+                events._reset_turn_updates(tokens)
+        assert sent.call_args.args[3].tool_call_id == "old"
+        assert sent.call_args.args[3].field_meta["switchboard"]["promptMessageId"] == old_id
+
+    def test_old_completion_does_not_disable_new_step_fallback(self, mock_conn, event_loop_fixture):
+        from acp_adapter import events
+        old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+        ids, meta, state = {}, {}, {"switchboard_prompt_message_id": new_id}
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, ids, meta, turn_state=state)
+        step = make_step_cb(mock_conn, "session-1", event_loop_fixture, ids, meta, turn_state=state)
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            tokens = events._bind_turn_updates([], old_id)
+            try:
+                progress("tool.started", "terminal", None, {}, tool_call_id="old")
+                progress("tool.completed", "terminal", None, None, tool_call_id="old", result="old")
+            finally:
+                events._reset_turn_updates(tokens)
+            tokens = events._bind_turn_updates([], new_id)
+            try:
+                progress("tool.started", "terminal", None, {}, tool_call_id="new")
+                step(1, [{"name":"terminal", "result":"new"}])
+            finally:
+                events._reset_turn_updates(tokens)
+        assert sent.call_count == 4
+        assert sent.call_args.args[3].tool_call_id == "new"
+        assert sent.call_args.args[3].field_meta["switchboard"]["toolResultObserved"] is True
+
+    def test_real_sequential_executor_preserves_old_worker_identity(self, mock_conn, event_loop_fixture, monkeypatch):
+        """The actual daemon executor propagates the old turn through a late worker."""
+        from acp_adapter import events
+        from agent import tool_executor
+        from agent.tool_executor import _ManagedToolResult
+
+        class Agent:
+            _interrupt_requested = False
+            def __init__(self):
+                self._tool_worker_threads = set()
+                self._tool_worker_threads_lock = threading.Lock()
+                self.tool_progress_callback = None
+            def _touch_activity(self, _message):
+                pass
+
+        agent = Agent()
+        started, release = threading.Event(), threading.Event()
+        old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+        def middleware(current, **_kwargs):
+            started.set()
+            assert release.wait(5)
+            current.tool_progress_callback("tool.started", "terminal", None, {"command":"x"}, tool_call_id="late")
+            return _ManagedToolResult(result="done", args={}, middleware_trace=[], blocked=False, dispatched=True)
+        monkeypatch.setattr(tool_executor, "_run_agent_tool_execution_middleware", middleware)
+        monkeypatch.setattr(tool_executor, "_resolve_sequential_tool_timeout", lambda: 10)
+        monkeypatch.setattr("tools.thread_context._callback_api", lambda: ())
+        def run_old():
+            tokens = events._bind_turn_updates([], old_id)
+            try:
+                tool_executor._run_sequential_tool_execution_middleware(agent, function_name="web_search",
+                    function_args={}, effective_task_id="test", tool_call_id="old", execute=lambda _args: "unused")
+            finally:
+                events._reset_turn_updates(tokens)
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            worker = threading.Thread(target=run_old)
+            worker.start()
+            assert started.wait(5)
+            agent.tool_progress_callback = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, {}, {},
+                turn_state={"switchboard_prompt_message_id":new_id})
+            release.set()
+            worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert sent.call_args.args[3].field_meta["switchboard"]["promptMessageId"] == old_id
+
+    def test_acp_router_carries_message_id_into_tool_updates(self, tmp_path):
+        """Exercise the SDK router, prompt handler and real executor thread."""
+        from acp.agent.router import build_agent_router
+        from acp_adapter.server import HermesACPAgent
+        from acp_adapter.session import SessionManager
+
+        def factory():
+            mock = MagicMock(name="MockAIAgent")
+            mock._required_delegation_launching = False
+            mock._has_unconsumed_required_delegations.return_value = False
+            return mock
+
+        async def run():
+            server = HermesACPAgent(session_manager=SessionManager(agent_factory=factory))
+            created = await server.new_session(cwd=str(tmp_path))
+            state = server.session_manager.get_session(created.session_id)
+            conn = MagicMock(spec=acp.Client)
+            conn.session_update = AsyncMock()
+            server._conn = conn
+            def conversation(*_args, **_kwargs):
+                state.agent.tool_progress_callback("tool.started", "terminal", None, {"command":"x"}, tool_call_id="call")
+                state.agent.tool_progress_callback("tool.completed", "terminal", None, None, tool_call_id="call", result="done")
+                return {"final_response":"ok", "messages":[]}
+            state.agent.run_conversation = conversation
+            prompt_id = str(uuid.uuid4())
+            await build_agent_router(server)("session/prompt", {"sessionId":created.session_id,
+                "messageId":prompt_id,"prompt":[{"type":"text","text":"synthetic"}]}, False)
+            updates = [call.kwargs.get("update") or call.args[1] for call in conn.session_update.await_args_list]
+            tools = [u for u in updates if getattr(u,"session_update",None) in {"tool_call","tool_call_update"}]
+            assert len(tools)==2
+            assert all(u.field_meta["switchboard"]["promptMessageId"]==prompt_id for u in tools)
+            assert tools[1].field_meta["switchboard"]["toolResultObserved"] is True
+        asyncio.run(run())
 
 
 
@@ -196,6 +438,19 @@ class TestToolProgressCallback:
 
 class TestStepCallback:
 
+    @pytest.mark.parametrize("raw, observed", [(None, False), ("", True), (0, True), (False, True)])
+    def test_step_evidence_matches_actual_previous_tool_round(self, mock_conn, event_loop_fixture, raw, observed):
+        from agent.turn_iteration_prep import _previous_tool_round
+        messages = [{"role":"assistant", "tool_calls":[{"id":"call", "function":{"name":"terminal"}}]}]
+        if raw is not None:
+            messages.append({"role":"tool", "tool_call_id":"call", "content":raw})
+        ids, meta = {}, {}
+        progress = make_tool_progress_cb(mock_conn, "session-1", event_loop_fixture, ids, meta)
+        step = make_step_cb(mock_conn, "session-1", event_loop_fixture, ids, meta)
+        with patch("acp_adapter.events._send_update", return_value=True) as sent:
+            progress("tool.started", "terminal", None, {}, tool_call_id="call")
+            step(1, _previous_tool_round(messages))
+        assert sent.call_args.args[3].field_meta["switchboard"]["toolResultObserved"] is observed
 
 
     @pytest.mark.parametrize("raw, expected", [("", ""), (0, "0"), (False, "False")])
@@ -203,7 +458,7 @@ class TestStepCallback:
         """A present-but-falsey ``result`` is the tool's real output, not a missing key (#10845)."""
         from collections import deque
 
-        cb = make_step_cb(mock_conn, "session-1", event_loop_fixture, {"terminal": deque(["tc-f"])}, {})
+        cb = make_step_cb(mock_conn, "session-1", event_loop_fixture, {"terminal": deque(["tc-f"])}, {"tc-f": {}})
         with patch("acp_adapter.events.asyncio.run_coroutine_threadsafe") as mock_rcts, \
              patch("acp_adapter.events.build_tool_complete") as mock_btc:
             mock_rcts.return_value = MagicMock(spec=Future)
@@ -272,7 +527,7 @@ class TestStepCallback:
 
         tool_call_ids = {"todo": deque(["tc-todo"])}
         loop = event_loop_fixture
-        cb = make_step_cb(mock_conn, "session-1", loop, tool_call_ids, {})
+        cb = make_step_cb(mock_conn, "session-1", loop, tool_call_ids, {"tc-todo": {}})
         todo_result = (
             '{"todos":['
             '{"id":"inspect","content":"Inspect ACP","status":"completed"},'
@@ -450,7 +705,7 @@ class TestToolCallsAlwaysReachATerminalStatus:
         from collections import deque
 
         ids = {"terminal": deque(["tc-1"])}
-        progress = make_tool_progress_cb(mock_conn, "s", event_loop_fixture, ids, {})
+        progress = make_tool_progress_cb(mock_conn, "s", event_loop_fixture, ids, {"tc-1": {}})
         with self._patch() as rcts:
             rcts.return_value = MagicMock(spec=Future)
             progress("tool.completed", "terminal", None, None, is_error=True,
